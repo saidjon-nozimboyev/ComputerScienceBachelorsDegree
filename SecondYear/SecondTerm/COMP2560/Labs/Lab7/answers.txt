@@ -1,0 +1,181 @@
+EXERCISE 1 — EXPLORE A BOUNDED BUFFER
+
+1(a) Compile/run results and ordering
+
+The program was compiled and run twice. Both runs completed all 20 produce/consume operations.
+The captured output files are:
+- Test_Outputs/exercise1_run1.txt
+- Test_Outputs/exercise1_run2.txt
+
+Selected output from Run 1:
+Produced: 759 (count=1)
+Produced: 545 (count=2)
+Produced: 72 (count=3)
+Produced: 150 (count=4)
+Produced: 280 (count=5)
+Consumed: 759 (count=4)
+Processed: 759
+Consumed: 545 (count=3)
+Processed: 545
+
+Selected output from Run 2:
+Produced: 927 (count=1)
+Produced: 526 (count=2)
+Produced: 406 (count=3)
+Produced: 244 (count=4)
+Produced: 526 (count=5)
+Consumed: 927 (count=4)
+Processed: 927
+Consumed: 526 (count=3)
+Processed: 526
+
+In these two captured runs, the producer filled the five-slot buffer before the consumer drained it,
+so the visible produce/consume ordering pattern happened to be the same. The generated item values were different because the random-number generator was seeded using the current time. 
+Thread scheduling is not guaranteed, so other runs may show producer and consumer operations interleaving differently. 
+The consumer still receives items in FIFO order because it removes them using the circular-buffer out index.
+
+1(b) Shared variables and critical sections
+
+The shared buffer state consists of:
+- buffer[BUFFER_SIZE]: the five slots holding produced items.
+- count: the number of items currently in the buffer.
+- in: the index where the producer will insert the next item.
+- out: the index where the consumer will remove the next item.
+
+The mutex and condition variables are also shared synchronization objects: mutex protects the buffer state, not_full tells 
+the producer that space may be available, and not_empty tells the consumer that an item may be available.
+
+The producer's critical section begins after pthread_mutex_lock(&mutex) and ends at pthread_mutex_unlock(&mutex). 
+It checks whether the buffer is full, writes buffer[in], advances in, increments count, signals not_empty, and then unlocks.
+
+The consumer's critical section similarly checks whether the buffer is empty, reads buffer[out], advances out, decrements count, 
+signals not_full, and unlocks. The buffer and its indexes/count must not be accessed concurrently without this protection.
+
+1(c) Roles of count, in, out, and modulo
+
+count stores how many items are currently waiting in the buffer. in identifies the next slot where the producer inserts an item. out 
+identifies the next slot where the consumer removes an item. The modulo operation, (index + 1) % BUFFER_SIZE, wraps an index from the 
+last slot back to slot 0. This makes the array operate as a circular buffer and allows its slots to be reused.
+
+1(d) When the producer and consumer wait
+
+The producer waits on not_full when count == BUFFER_SIZE, because there is no free slot. It waits in a while loop so it checks 
+the condition again after waking.
+
+The consumer waits on not_empty when count == 0, because there is no item to remove. It also uses a while loop to recheck the 
+condition after waking.
+
+pthread_cond_wait() releases the mutex while the thread is blocked and reacquires the mutex before returning. 
+This allows the other thread to change the buffer state while the waiting thread sleeps.
+
+1(e) Why generation and processing happen outside the critical section
+
+produce_item() is called before the producer locks the mutex because generating a value does not require access to the shared buffer.
+consume_item() is called after the consumer unlocks because processing the removed item does not require the buffer either. 
+Keeping these operations outside the critical section minimizes the time the mutex is held, lets the other thread access the buffer sooner, 
+and reduces unnecessary blocking.
+
+
+EXERCISE 2 — WHY USE WHILE INSTEAD OF IF?
+
+2(a) Original program output
+
+The original program was compiled and run. One captured output was:
+Consumer 1: checking buffer
+Consumer 2: checking buffer
+Consumer 2: removed 42
+Consumer 1: ERROR - woke with empty buffer
+
+The exact consumer ID that removes the item may vary. Both consumers begin with an empty buffer and wait.
+The main thread inserts one item and broadcasts to both consumers. One consumer removes the only item; 
+the other wakes after the buffer has become empty and reaches the diagnostic error message.
+
+2(b) Incorrect condition check and why waking is not a guarantee
+
+The incorrect check is `if (count == 0)` immediately before pthread_cond_wait() in the consumer. 
+A condition-variable notification does not reserve an item for the thread that wakes. 
+pthread_cond_broadcast() wakes both waiting consumers even though the producer inserted only one item. 
+They must compete to reacquire the mutex. The first consumer that gets the mutex removes the item and changes count to zero.
+When the other consumer gets the mutex, the condition is no longer true in the sense needed to consume an item. 
+Also, condition-variable waits can return spuriously, so code must always recheck the shared condition.
+
+2(c) Replace if with while and run with a timeout
+
+The first check was changed from `if (count == 0)` to `while (count == 0)`. The corrected program was run with a two-second timeout. 
+The captured output was:
+
+Consumer 1: checking buffer
+Consumer 2: checking buffer
+Consumer 1: removed 42
+
+The timeout ended the run with exit code 124. This is expected for this lab test: one consumer removes the single item, 
+and the other consumer wakes, reacquires the mutex, finds count still equal to zero, and waits again. 
+No second item is inserted, so there is no later signal that would let the waiting consumer finish. 
+The main thread remains blocked joining that consumer.
+
+2(d) Why the corrected check is safer
+
+The while loop checks the condition again every time pthread_cond_wait() returns. A consumer only removes an item if count is 
+nonzero while it holds the mutex. This prevents the second consumer from treating a notification as a guarantee that an item is 
+still available, and prevents an invalid removal or count from becoming negative. The program does not let both consumers finish 
+because the test supplies only one item for two consumers; that is the intended demonstration, not a failure of the while-loop correction.
+
+
+EXERCISE 3 — SIGNALING AND THREAD EXECUTION
+
+3(a) Original program output and message order
+
+The original program was compiled and run. The captured output was:
+Consumer: waiting for data
+Producer: ready = 1
+Consumer: data is ready
+
+The producer's one-second sleep gives the consumer time to lock the mutex, see ready == 0, print its waiting message, 
+and call pthread_cond_wait(). The producer then sets ready, signals the condition variable, and unlocks the mutex.
+ The consumer wakes and prints that the data is ready.
+
+3(b) What pthread_cond_wait() does to the mutex
+
+pthread_cond_wait(&cond, &mutex) atomically releases the mutex as the consumer begins waiting and blocks the consumer on the 
+condition variable. Releasing the mutex lets the producer acquire it and update ready. When the consumer is awakened 
+(or returns spuriously), pthread_cond_wait() reacquires the same mutex before it returns to the consumer. 
+The consumer can then safely check ready again while holding the mutex.
+
+3(c) Move pthread_cond_signal() after pthread_mutex_unlock()
+
+The signal was moved to immediately after pthread_mutex_unlock(&mutex), while the producer still changed ready while 
+holding the mutex. The observed output remained:
+Consumer: waiting for data
+Producer: ready = 1
+Consumer: data is ready
+
+This change does not necessarily make this program incorrect. The shared predicate ready is still updated while 
+holding the mutex. If the consumer is already waiting, the producer signals it after unlocking. 
+If the producer updates ready before the consumer begins waiting, the consumer later locks the mutex, sees ready == 1, 
+and skips the wait. The condition is protected by the mutex and the consumer uses a while loop to recheck it.
+
+3(d) Remove the producer's sleep(1) and repeat
+
+The sleep was removed, and the program was run multiple times. Two observed outputs were:
+
+Run 1:
+Producer: ready = 1
+Consumer: data is ready
+
+Run 2:
+Consumer: waiting for data
+Producer: ready = 1
+Consumer: data is ready
+
+Yes, the producer can set ready before the consumer reaches the condition wait. In that case the consumer 
+locks the mutex, sees ready == 1, and does not wait. The producer's earlier signal may have no waiting thread to wake,
+but that does not cause a problem because ready remains set. If the consumer checks ready first and waits,
+the producer later changes ready and signals it. This is why the shared predicate must be checked in a while loop while 
+holding the mutex.
+
+3(e) Does pthread_cond_signal() guarantee immediate execution?
+
+No. pthread_cond_signal() wakes (or makes eligible to run) one thread waiting on the condition variable, 
+but it does not force that thread to execute immediately. The scheduler decides when the consumer runs. 
+The consumer must also reacquire the mutex before it can continue past pthread_cond_wait(). 
+The producer may therefore print its message or continue running before the consumer executes.
